@@ -1,13 +1,14 @@
 // Passive, public-information checks for a domain.
 // Nothing here scans ports or tests for vulnerabilities: it reads DNS records,
-// the public TLS certificate and the website's response headers, the same
+// public certificate records and the website's response headers, the same
 // things any browser or mail server sees.
+//
+// Runs on Cloudflare Workers as well as Node.js, so it uses only fetch():
+// DNS goes over HTTPS (./doh), and certificate dates come from public
+// Certificate Transparency logs because Workers cannot read a server's
+// certificate directly.
 
-import { promises as dns } from "node:dns";
-import net from "node:net";
-import tls from "node:tls";
-import http from "node:http";
-import https from "node:https";
+import * as dns from "./doh";
 
 export type Status = "pass" | "warn" | "fail" | "info";
 
@@ -41,7 +42,7 @@ export function normalizeDomain(input: string): string | null {
   d = d.replace(/^www\./, "");
   d = d.replace(/\.$/, "");
   if (d.length < 4 || d.length > 253) return null;
-  if (net.isIP(d)) return null;
+  if (isIPv4(d) || isIPv6(d)) return null;
   const label = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
   const parts = d.split(".");
   if (parts.length < 2 || !parts.every((p) => label.test(p))) return null;
@@ -72,15 +73,28 @@ function withTimeout<T>(p: Promise<T>, ms = TIMEOUT_MS): Promise<T> {
 
 async function txt(name: string): Promise<string[]> {
   try {
-    const rows = await withTimeout(dns.resolveTxt(name));
-    return rows.map((r) => r.join(""));
+    return await withTimeout(dns.resolveTxt(name));
   } catch {
     return [];
   }
 }
 
+function isIPv4(s: string): boolean {
+  return /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/.test(s);
+}
+
+function isIPv6(s: string): boolean {
+  if (!s.includes(":") || !/^[0-9a-f:.]+$/i.test(s)) return false;
+  try {
+    new URL(`http://[${s}]/`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function isPublicIp(ip: string): boolean {
-  if (net.isIPv4(ip)) {
+  if (isIPv4(ip)) {
     const [a, b] = ip.split(".").map(Number);
     if (a === 10 || a === 127 || a === 0) return false;
     if (a === 169 && b === 254) return false;
@@ -90,7 +104,7 @@ export function isPublicIp(ip: string): boolean {
     if (a >= 224) return false;
     return true;
   }
-  if (net.isIPv6(ip)) {
+  if (isIPv6(ip)) {
     const x = ip.toLowerCase();
     if (x === "::1" || x === "::") return false;
     if (x.startsWith("fc") || x.startsWith("fd") || x.startsWith("fe80")) return false;
@@ -100,7 +114,20 @@ export function isPublicIp(ip: string): boolean {
   return false;
 }
 
-async function publicAddress(host: string): Promise<string | null> {
+// Cached briefly so the certificate, redirect and header checks share lookups
+// (Cloudflare's free plan allows 50 outbound requests per visitor request).
+const addressCache = new Map<string, { at: number; ip: Promise<string | null> }>();
+
+function publicAddress(host: string): Promise<string | null> {
+  const hit = addressCache.get(host);
+  if (hit && Date.now() - hit.at < 60_000) return hit.ip;
+  if (addressCache.size > 500) addressCache.clear();
+  const ip = lookupPublicAddress(host);
+  addressCache.set(host, { at: Date.now(), ip });
+  return ip;
+}
+
+async function lookupPublicAddress(host: string): Promise<string | null> {
   try {
     const v4 = await withTimeout(dns.resolve4(host)).catch(() => [] as string[]);
     const all = v4.length ? v4 : await withTimeout(dns.resolve6(host)).catch(() => [] as string[]);
@@ -113,36 +140,28 @@ async function publicAddress(host: string): Promise<string | null> {
   }
 }
 
-type HttpResult = { status: number; headers: http.IncomingHttpHeaders };
+export type HeaderMap = Record<string, string>;
+type HttpResult = { status: number; headers: HeaderMap };
 
-// One request, pinned to an address we already verified is public.
-function request(url: URL, ip: string): Promise<HttpResult> {
-  const lib = url.protocol === "https:" ? https : http;
-  return withTimeout(
-    new Promise<HttpResult>((resolve, reject) => {
-      const req = lib.request(
-        url,
-        {
-          method: "GET",
-          headers: { "user-agent": "ExposureMap-Check/1.0 (+passive header check)" },
-          lookup: (_h, opts, cb) => {
-            const family = net.isIPv6(ip) ? 6 : 4;
-            if ((opts as { all?: boolean }).all) {
-              (cb as unknown as (e: null, a: { address: string; family: number }[]) => void)(null, [{ address: ip, family }]);
-            } else {
-              cb(null, ip, family);
-            }
-          },
-        },
-        (res) => {
-          res.resume();
-          resolve({ status: res.statusCode || 0, headers: res.headers });
-        },
-      );
-      req.on("error", reject);
-      req.end();
-    }),
-  );
+// One GET request, redirects not followed. The host was already checked to
+// resolve only to public addresses; on Cloudflare the global_fetch_strictly_public
+// flag also stops fetch() from ever reaching a private network.
+async function request(url: URL): Promise<HttpResult> {
+  const res = await fetch(url, {
+    method: "GET",
+    redirect: "manual",
+    headers: { "user-agent": "ExposureMap-Check/1.0 (+passive header check)" },
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  });
+  res.body?.cancel().catch(() => {});
+  const headers: HeaderMap = {};
+  res.headers.forEach((v, k) => (headers[k.toLowerCase()] = v));
+  return { status: res.status, headers };
+}
+
+// Only the standard web ports: the check never knocks on other ports.
+function allowedUrl(url: URL): boolean {
+  return (url.protocol === "http:" || url.protocol === "https:") && url.port === "" && !url.username && !url.password;
 }
 
 // Follow up to 4 redirects, re-checking every new host.
@@ -150,13 +169,14 @@ async function fetchFollow(start: string): Promise<{ final: URL; res: HttpResult
   let url = new URL(start);
   const chain = [url.toString()];
   for (let i = 0; i < 5; i++) {
+    if (!allowedUrl(url)) return null;
+    if (isIPv4(url.hostname) || url.hostname.startsWith("[")) return null;
     const ip = await publicAddress(url.hostname);
     if (!ip) return null;
-    const res = await request(url, ip);
+    const res = await request(url);
     const loc = res.headers.location;
     if (res.status >= 300 && res.status < 400 && loc) {
       url = new URL(loc, url);
-      if (!["http:", "https:"].includes(url.protocol)) return null;
       chain.push(url.toString());
       continue;
     }
@@ -248,17 +268,13 @@ const DKIM_SELECTORS = ["google", "selector1", "selector2", "default", "k1", "k2
 async function checkDkim(domain: string): Promise<CheckResult> {
   const base = { id: "dkim", group: "email" as const, title: "DKIM signing" };
   const found: string[] = [];
+  // One TXT query per selector. Hosted providers often publish the key as a
+  // CNAME to their own zone; the resolver follows it and returns both.
   await Promise.all(
     DKIM_SELECTORS.map(async (s) => {
-      const name = `${s}._domainkey.${domain}`;
-      const recs = await txt(name);
-      if (recs.some((r) => /v=DKIM1|k=rsa|p=/i.test(r))) {
-        found.push(s);
-        return;
-      }
       try {
-        const cn = await withTimeout(dns.resolveCname(name), 3000);
-        if (cn.length) found.push(s);
+        const ans = await withTimeout(dns.answers(`${s}._domainkey.${domain}`, "TXT"), 4000);
+        if (ans.some((a) => a.type === "CNAME" || (a.type === "TXT" && /v=DKIM1|k=rsa|p=/i.test(a.data)))) found.push(s);
       } catch {
         /* none */
       }
@@ -303,43 +319,78 @@ async function checkMx(domain: string): Promise<CheckResult> {
 
 // ---------- web ----------
 
+// Can a browser open https://domain without a warning? Workers (like browsers)
+// refuse untrusted certificates, so a plain HTTPS request answers that.
+async function httpsTrust(domain: string): Promise<"trusted" | "untrusted" | "unreachable"> {
+  try {
+    const res = await request(new URL(`https://${domain}/`));
+    // Cloudflare reports a failed or untrusted origin handshake as 525 / 526.
+    if (res.status === 525 || res.status === 526) return "untrusted";
+    return "trusted";
+  } catch (e) {
+    const err = e as { message?: string; cause?: { code?: string; message?: string } };
+    const text = `${err.message || ""} ${err.cause?.code || ""} ${err.cause?.message || ""}`;
+    return /cert|ssl|tls|self.signed|altname|handshake/i.test(text) ? "untrusted" : "unreachable";
+  }
+}
+
+type CtCert = { notAfter: string; issuer?: string };
+
+// The newest unexpired certificate for this exact name in public
+// Certificate Transparency logs (crt.sh). Every publicly trusted certificate
+// must be logged there. undefined = the log could not be reached.
+async function latestCertificate(domain: string): Promise<CtCert | null | undefined> {
+  try {
+    const res = await fetch(`https://crt.sh/?q=${encodeURIComponent(domain)}&output=json&exclude=expired&deduplicate=Y`, {
+      headers: { accept: "application/json", "user-agent": "ExposureMap-Check/1.0" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return undefined;
+    const rows = (await res.json()) as { issuer_name?: string; name_value?: string; not_before?: string; not_after?: string }[];
+    const now = Date.now();
+    const utc = (s: string) => Date.parse(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`);
+    const matching = rows.filter(
+      (r) =>
+        r.not_after &&
+        r.not_before &&
+        utc(r.not_before) <= now &&
+        utc(r.not_after) > now &&
+        (r.name_value || "").toLowerCase().split("\n").map((n) => n.trim()).includes(domain),
+    );
+    if (!matching.length) return null;
+    const best = matching.reduce((a, b) => (utc(b.not_after!) > utc(a.not_after!) ? b : a));
+    const issuer = (best.issuer_name || "").match(/O=("[^"]+"|[^,]+)/)?.[1]?.replace(/"/g, "").trim();
+    return { notAfter: new Date(utc(best.not_after!)).toISOString(), issuer };
+  } catch {
+    return undefined;
+  }
+}
+
 async function checkTls(domain: string): Promise<CheckResult> {
   const base = { id: "tls", group: "web" as const, title: "HTTPS certificate" };
   const ip = await publicAddress(domain);
   if (!ip) return { ...base, status: "info", summary: "No public website found at this domain." };
-  try {
-    const info = await withTimeout(
-      new Promise<{ authorized: boolean; error?: string; validTo?: string; issuer?: string; protocol?: string | null }>((resolve, reject) => {
-        const sock = tls.connect({ host: ip, port: 443, servername: domain, rejectUnauthorized: false }, () => {
-          const cert = sock.getPeerCertificate();
-          resolve({
-            authorized: sock.authorized,
-            error: sock.authorizationError ? String(sock.authorizationError) : undefined,
-            validTo: cert?.valid_to,
-            issuer: [cert?.issuer?.O || cert?.issuer?.CN].flat()[0],
-            protocol: sock.getProtocol(),
-          });
-          sock.end();
-        });
-        sock.on("error", reject);
-      }),
-    );
-    const days = info.validTo ? Math.floor((Date.parse(info.validTo) - Date.now()) / 86400000) : NaN;
-    const detail = [info.issuer && `Issuer: ${info.issuer}`, info.validTo && `Expires: ${info.validTo}`, info.protocol && `Protocol: ${info.protocol}`]
-      .filter(Boolean)
-      .join("\n");
-    if (!info.authorized)
-      return { ...base, status: "fail", summary: `Browsers will show a warning: ${info.error || "certificate is not trusted"}.`, detail, fix: "Install a valid certificate for this exact name (Let's Encrypt is free)." };
-    if (days < 14)
-      return { ...base, status: "fail", summary: `Certificate expires in ${days} days.`, detail, fix: "Renew now and turn on automatic renewal." };
-    if (info.protocol === "TLSv1" || info.protocol === "TLSv1.1")
-      return { ...base, status: "warn", summary: `Server negotiated ${info.protocol}, which is outdated.`, detail, fix: "Disable TLS 1.0 and 1.1." };
-    if (days < 30)
-      return { ...base, status: "warn", summary: `Certificate is valid but expires in ${days} days.`, detail, fix: "Check that automatic renewal is working." };
-    return { ...base, status: "pass", summary: `Valid certificate, ${days} days left.`, detail };
-  } catch {
-    return { ...base, status: "warn", summary: "Could not complete an HTTPS connection on port 443.", fix: "If this domain has a website, make sure it is served over HTTPS." };
+  const [trust, ct] = await Promise.all([httpsTrust(domain), latestCertificate(domain)]);
+  const days = ct ? Math.floor((Date.parse(ct.notAfter) - Date.now()) / 86400000) : NaN;
+  const detail = ct
+    ? [ct.issuer && `Issuer: ${ct.issuer}`, `Expires: ${ct.notAfter.slice(0, 10)}`, "Source: public Certificate Transparency logs"]
+        .filter(Boolean)
+        .join("\n")
+    : undefined;
+  const fixCert = "Install a valid certificate for this exact name (Let's Encrypt is free).";
+  if (trust === "untrusted")
+    return { ...base, status: "fail", summary: "Browsers will show a security warning: the certificate is not trusted for this name.", detail, fix: fixCert };
+  if (trust === "unreachable") {
+    if (ct === null)
+      return { ...base, status: "fail", summary: "No secure website, and no valid certificate for this name exists on public record.", fix: fixCert };
+    return { ...base, status: "warn", summary: "Could not complete an HTTPS connection on port 443.", detail, fix: "If this domain has a website, make sure it is served over HTTPS." };
   }
+  if (!ct)
+    return { ...base, status: "pass", summary: "The certificate is trusted by browsers. Its expiry date could not be looked up right now." };
+  if (days < 14) return { ...base, status: "fail", summary: `Certificate expires in ${days} days.`, detail, fix: "Renew now and turn on automatic renewal." };
+  if (days < 30)
+    return { ...base, status: "warn", summary: `Certificate is valid but expires in ${days} days.`, detail, fix: "Check that automatic renewal is working." };
+  return { ...base, status: "pass", summary: `Valid certificate, ${days} days left.`, detail };
 }
 
 async function checkRedirect(domain: string): Promise<CheckResult> {
@@ -355,7 +406,7 @@ async function checkRedirect(domain: string): Promise<CheckResult> {
   }
 }
 
-export function evaluateHeaders(h: http.IncomingHttpHeaders): CheckResult[] {
+export function evaluateHeaders(h: HeaderMap): CheckResult[] {
   const get = (k: string) => {
     const v = h[k];
     return Array.isArray(v) ? v.join(", ") : v;

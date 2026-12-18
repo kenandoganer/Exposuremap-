@@ -18,7 +18,7 @@ function limited(ip: string): boolean {
 }
 
 export async function POST(request: Request) {
-  const ip = (request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
+  const ip = request.headers.get("cf-connecting-ip") || (request.headers.get("x-forwarded-for") || "unknown").split(",")[0].trim();
   if (limited(ip)) {
     return Response.json({ error: "Too many checks from your network. Try again in 10 minutes." }, { status: 429 });
   }

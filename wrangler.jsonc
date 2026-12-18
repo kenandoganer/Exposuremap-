@@ -1,0 +1,14 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "exposuremap",
+  "main": ".open-next/worker.js",
+  "compatibility_date": "2026-12-01",
+  // global_fetch_strictly_public: the worker's fetch() can only reach the
+  // public internet, never private networks. Part of the SSRF protection.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  "observability": { "enabled": true }
+}
