@@ -1,36 +1,32 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ExposureMap Advisory
 
-## Getting Started
+Marketing site and free domain security check for ExposureMap Advisory.
 
-First, run the development server:
+## What's here
+
+- `src/app/page.tsx`: the home page (hero, risks, how it works, packages, about, contact)
+- `src/components/DomainCheck.tsx`: the free check form and the results list
+- `src/lib/checks.ts`: the checks themselves (SPF, DMARC, DKIM, MX, HTTPS certificate, HTTP→HTTPS redirect, security headers)
+- `src/app/api/check/route.ts`: the API the form calls (`POST /api/check` with `{ "domain": "example.com" }`)
+- `src/lib/site.ts`: **edit this first.** Email, booking link, prices and package text
+
+All checks are passive: DNS records, the public TLS certificate and response headers. Private and internal addresses are refused, and every redirect is re-checked.
+
+## Run locally
 
 ```bash
+npm install
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open http://localhost:3000.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Deploy
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Import this repo in Vercel (vercel.com → Add New → Project). There's nothing to configure. Every push to `main` redeploys.
 
-## Learn More
+## Next steps
 
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+1. Lead capture: store check results and emails (Supabase)
+2. Paid Exposure Snapshot checkout (Stripe)
+3. Client portal and monthly monitoring for Monthly Advisor clients
